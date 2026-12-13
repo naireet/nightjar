@@ -147,6 +147,9 @@ struct State {
     /// Monotonic generation incremented on every `load`, so an old stream's teardown cannot unload
     /// a newer stream.
     load_gen: u64,
+    /// Incremented by every successful native (re)load, including those within one generation,
+    /// so a check can tell whether the instance it read is still the one loaded.
+    revision: u64,
     video: VideoInfo,
     requested_channels: u8,
     audio_mode: AudioMode,
@@ -240,6 +243,7 @@ impl Ndl {
                 app_id: CString::default(),
                 loaded: false,
                 load_gen: 0,
+                revision: 0,
                 video: VideoInfo::default(),
                 requested_channels: 2,
                 audio_mode: AudioMode::Pcm { channels: 2 },
@@ -456,7 +460,14 @@ impl Ndl {
                 return Err(last_err);
             }
         }
+        self.after_load(state);
+        Ok(())
+    }
+
+    /// Marks a successful load, primes its audio and re-applies HDR metadata.
+    fn after_load(&self, state: &mut State) {
         state.loaded = true;
+        state.revision = state.revision.wrapping_add(1);
         // Prime the audio pipeline with one silent frame, as ss4s does.
         match state.audio_mode {
             AudioMode::Pcm { channels } => {
@@ -478,7 +489,41 @@ impl Ndl {
             // SAFETY: after a load, as the header asks.
             unsafe { set(hdr) };
         }
-        Ok(())
+    }
+
+    /// The current native load's revision, while `generation` is still loaded.
+    pub fn revision(&self, generation: u64) -> Option<u64> {
+        let state = self.read();
+        (state.loaded && generation != 0 && state.load_gen == generation).then_some(state.revision)
+    }
+
+    /// The C1 start check's repair: unloads and loads again with exactly the current video,
+    /// audio mode and HDR state (no audio fallback, which would desync the audio path already
+    /// chosen), if `generation` and `revision` still name the instance that was read. Runs
+    /// `on_reloaded` under the write lock, as [`Self::ensure_audio_mode_then`] does. A failed
+    /// load leaves NDL unloaded and returns the error.
+    pub fn reload_same_then(
+        &self,
+        generation: u64,
+        revision: u64,
+        on_reloaded: impl FnOnce(),
+    ) -> Result<bool, String> {
+        let mut state = self.write();
+        if !state.loaded
+            || generation == 0
+            || state.load_gen != generation
+            || state.revision != revision
+        {
+            return Ok(false);
+        }
+        // SAFETY: plain call; NDL tolerates an unload of what it loaded.
+        unsafe { (self.api.unload)() };
+        state.loaded = false;
+        let mut info = Self::build_data_info(state.video, state.audio_mode);
+        self.try_load(&mut state, &mut info)?;
+        self.after_load(&mut state);
+        on_reloaded();
+        Ok(true)
     }
 
     /// Reloads with another audio channel count when the stream's differs from the load's.

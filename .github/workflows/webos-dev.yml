@@ -11,6 +11,10 @@ on:
       - 'app/build.gradle'
       - '.github/workflows/webos-dev.yml'
   workflow_dispatch:
+    inputs:
+      fix:
+        description: Build tag N for 7.8.10-c1fix.N (defaults to the run number)
+        required: false
 
 concurrency:
   group: webos-dev-${{ github.ref }}
@@ -27,12 +31,13 @@ jobs:
       ZIG_VERSION: '0.15.2'
       ZIG_SHA256: 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
       RUSTUP_TOOLCHAIN: '1.98.1-x86_64-unknown-linux-gnu'
+      NIGHTJAR_BUILD_TAG: c1fix.${{ inputs.fix || github.run_number }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Rust toolchain
-        run: rustup toolchain install 1.98.1-x86_64-unknown-linux-gnu --profile minimal --no-self-update
+        run: rustup toolchain install 1.98.1-x86_64-unknown-linux-gnu --profile minimal --component rustfmt --no-self-update
       - name: Rust version
         id: rustc
         run: echo "version=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
@@ -61,10 +66,19 @@ jobs:
           path: protocol/target/armv7-unknown-linux-gnueabi
           key: webos-${{ steps.rustc.outputs.version }}-${{ env.ZIG_VERSION }}-${{ hashFiles('protocol/Cargo.lock', 'protocol/Cargo.toml', 'protocol/webos/Cargo.toml') }}
           restore-keys: webos-${{ steps.rustc.outputs.version }}-${{ env.ZIG_VERSION }}-
+      - name: Format and unit tests (webOS crate, host Linux)
+        working-directory: protocol
+        run: |
+          rustfmt --check --edition 2024 webos/src/start_check.rs
+          cargo test -p nightjar-webos --locked
       - name: Build and package the webOS .ipk
         run: |
           bash protocol/build-webos.sh
-          ls -lh protocol/target/webos/*.ipk
+          cd protocol/target/webos
+          for f in com.butterpollo.nightjar_*_arm.ipk; do
+            mv "$f" "${f%_arm.ipk}-${NIGHTJAR_BUILD_TAG}_arm.ipk"
+          done
+          ls -lh *.ipk
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: webos-dev-ipk

@@ -16,6 +16,7 @@ use nightjar_core::video::{Frame, FrameType};
 use crate::logf;
 use crate::ndl::{self, HdrInfo};
 use crate::opus;
+use crate::start_check;
 
 /// What a stretch of frames took on their way to the TV, for the statistics: each stage Nightjar
 /// can see, from the host's own report to NDL taking the frame.
@@ -125,6 +126,16 @@ impl MediaShared {
     fn fail(&self, message: String) {
         logf!("media: {message}");
         *self.error.lock().unwrap_or_else(|p| p.into_inner()) = message;
+    }
+
+    /// Records a decoder failure from outside the decoder (the C1 start check's reload).
+    pub fn fail_stream(&self, message: String) {
+        self.fail(message);
+    }
+
+    /// Makes the decoder drop frames until a key frame, which it asks the PC for.
+    pub fn arm_need_idr(&self) {
+        self.need_idr.store(true, Ordering::Release);
     }
 
     /// The pictures waiting in the TV's render buffer: (after the last frame, the most since the
@@ -305,6 +316,15 @@ impl VideoDecoder for NdlVideo {
             setup.fps,
             setup.format
         );
+        logf!(
+            "{} load gen {generation}: {}x{} codec {name} ({codec}), stream {} fps, audio {:?}; video.unknown1=0 (NDL has no frame-rate input: Load reads only width, height and codec)",
+            start_check::TAG,
+            setup.width,
+            setup.height,
+            setup.fps,
+            ndl.audio_mode()
+        );
+        start_check::spawn(self.shared.clone(), generation, setup.fps);
         Ok(())
     }
 

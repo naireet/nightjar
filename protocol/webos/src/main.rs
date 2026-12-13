@@ -37,6 +37,8 @@ mod sdl;
 #[cfg(target_os = "linux")]
 mod settings;
 #[cfg(target_os = "linux")]
+mod start_check;
+#[cfg(target_os = "linux")]
 mod stream;
 
 /// The app id in `appinfo.json`; webOS also passes it to the process as `APPID`.
@@ -133,7 +135,10 @@ fn run() -> i32 {
     // same SDL-webOS: NDL drives the video plane through the SDL it links, and started before
     // SDL_Init it refuses every load later ("player is not loaded").
     let multichannel = match ndl::ndl().and_then(|n| n.init(APP_ID).map(|()| n)) {
-        Ok(n) => n.multichannel(),
+        Ok(n) => {
+            start_check::prewarm();
+            n.multichannel()
+        }
         Err(e) => {
             logf!("{e}");
             false
