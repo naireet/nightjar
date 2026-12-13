@@ -107,8 +107,11 @@ pub fn verdict(state: &OutputState) -> Verdict {
 fn field(line: &str) -> Option<(&str, &str)> {
     let (key, value) = line.split_once(['=', ':'])?;
     let key = key.trim();
-    (!key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.'))
-        .then(|| (key, value.trim()))
+    (!key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.'))
+    .then(|| (key, value.trim()))
 }
 
 /// A `- Section -` banner in the rate node.
@@ -183,9 +186,15 @@ fn exec(command: &str, timeout_ms: u32) -> Result<String, String> {
     let reply: serde_json::Value =
         serde_json::from_str(text.trim()).map_err(|_| format!("no reply in {timeout_ms} ms"))?;
     if reply["returnValue"] != serde_json::Value::Bool(true) {
-        return Err(format!("refused: {}", text.trim().chars().take(160).collect::<String>()));
+        return Err(format!(
+            "refused: {}",
+            text.trim().chars().take(160).collect::<String>()
+        ));
     }
-    Ok(reply["stdoutString"].as_str().unwrap_or_default().to_owned())
+    Ok(reply["stdoutString"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned())
 }
 
 /// One read of the output's state.
@@ -193,7 +202,10 @@ fn sample() -> Result<OutputState, String> {
     let text = exec(&read_command(), READ_TIMEOUT_MS)?;
     let state = parse(&text);
     if state.instances.is_none() || (state.instances == Some(1) && state.frames_matched.is_none()) {
-        return Err(format!("unparsed: {:?}", text.chars().take(300).collect::<String>()));
+        return Err(format!(
+            "unparsed: {:?}",
+            text.chars().take(300).collect::<String>()
+        ));
     }
     Ok(state)
 }
@@ -227,7 +239,12 @@ pub fn spawn(shared: Arc<MediaShared>, generation: u64, fps: i32) {
 }
 
 /// Waits until at least `target` frames went to the decoder; the count, or why not.
-fn wait_frames(shared: &MediaShared, ndl: &ndl::Ndl, generation: u64, target: u64) -> Result<u64, &'static str> {
+fn wait_frames(
+    shared: &MediaShared,
+    ndl: &ndl::Ndl,
+    generation: u64,
+    target: u64,
+) -> Result<u64, &'static str> {
     let start = Instant::now();
     loop {
         if ndl.revision(generation).is_none() {
