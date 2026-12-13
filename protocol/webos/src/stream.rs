@@ -598,6 +598,12 @@ fn connect(
         server_codec_mode_support: if scm != 0 { scm } else { SCM_H264 },
     };
     let shared = MediaShared::new(audio, hdr);
+    {
+        let events = events.clone();
+        shared.set_on_fatal(move |message| {
+            send_event(&events, Event::StreamEnded { session_id, message });
+        });
+    }
     let listener = Arc::new(EventListener {
         session_id,
         events: events.clone(),

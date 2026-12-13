@@ -238,17 +238,23 @@ pub fn spawn(shared: Arc<MediaShared>, generation: u64, fps: i32) {
     }
 }
 
-/// Waits until at least `target` frames went to the decoder; the count, or why not.
+/// Waits until at least `target` frames went to the decoder, while `generation` (and the load
+/// `revision`, when given) stays loaded; the count, or why not.
 fn wait_frames(
     shared: &MediaShared,
     ndl: &ndl::Ndl,
     generation: u64,
+    revision: Option<u64>,
     target: u64,
 ) -> Result<u64, &'static str> {
     let start = Instant::now();
     loop {
-        if ndl.revision(generation).is_none() {
-            return Err("the stream ended");
+        match ndl.revision(generation) {
+            None => return Err("the stream ended"),
+            Some(now) if revision.is_some_and(|r| r != now) => {
+                return Err("the load changed");
+            }
+            Some(_) => {}
         }
         let frames = shared.frames.load(std::sync::atomic::Ordering::Relaxed);
         if frames >= target {
@@ -265,7 +271,7 @@ fn run(shared: &MediaShared, generation: u64) {
     let Ok(ndl) = ndl::ndl() else {
         return;
     };
-    if let Err(why) = wait_frames(shared, ndl, generation, 1) {
+    if let Err(why) = wait_frames(shared, ndl, generation, None, 1) {
         logf!("{TAG} check stopped before the first frame: {why}");
         return;
     }
@@ -274,7 +280,7 @@ fn run(shared: &MediaShared, generation: u64) {
         Ok(state) => logf!("{TAG} at the first frame: {state}"),
         Err(e) => logf!("{TAG} at the first frame: read unavailable ({e})"),
     }
-    let frames = match wait_frames(shared, ndl, generation, VERDICT_FRAMES) {
+    let frames = match wait_frames(shared, ndl, generation, None, VERDICT_FRAMES) {
         Ok(frames) => frames,
         Err(why) => {
             logf!("{TAG} no verdict: {why}");
@@ -305,30 +311,39 @@ fn run(shared: &MediaShared, generation: u64) {
     };
     logf!("{TAG} verdict: bad ({reason}); reloading NDL once");
     let started = Instant::now();
-    match ndl.reload_same_then(generation, revision, || shared.arm_need_idr()) {
-        Ok(true) => logf!(
-            "{TAG} reloaded in {} ms; waiting for a key frame from the PC",
-            started.elapsed().as_millis()
-        ),
-        Ok(false) => {
+    let repaired = match ndl.reload_same_then(generation, revision, || shared.arm_need_idr()) {
+        Ok(Some(repaired)) => {
+            logf!(
+                "{TAG} reloaded in {} ms; waiting for a key frame from the PC",
+                started.elapsed().as_millis()
+            );
+            repaired
+        }
+        Ok(None) => {
             logf!("{TAG} reload skipped: the load changed since the read");
             return;
         }
         Err(e) => {
             logf!("{TAG} reload failed: {e}");
-            shared.fail_stream(e);
+            shared.fail_stream(format!("The TV's decoder could not restart: {e}"));
             return;
         }
-    }
+    };
     let reloaded_at = shared.frames.load(std::sync::atomic::Ordering::Relaxed);
-    let frames = match wait_frames(shared, ndl, generation, reloaded_at + VERDICT_FRAMES) {
+    let target = reloaded_at + VERDICT_FRAMES;
+    let frames = match wait_frames(shared, ndl, generation, Some(repaired), target) {
         Ok(frames) => frames,
         Err(why) => {
             logf!("{TAG} after reload: no read ({why})");
             return;
         }
     };
-    match sample() {
+    let state = sample();
+    if ndl.revision(generation) != Some(repaired) {
+        logf!("{TAG} after reload: the load changed during the read");
+        return;
+    }
+    match state {
         Ok(state) => {
             let after = match verdict(&state) {
                 Verdict::Good => "good".to_owned(),

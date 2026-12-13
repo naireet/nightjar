@@ -500,21 +500,21 @@ impl Ndl {
     /// The C1 start check's repair: unloads and loads again with exactly the current video,
     /// audio mode and HDR state (no audio fallback, which would desync the audio path already
     /// chosen), if `generation` and `revision` still name the instance that was read. Runs
-    /// `on_reloaded` under the write lock, as [`Self::ensure_audio_mode_then`] does. A failed
-    /// load leaves NDL unloaded and returns the error.
+    /// `on_reloaded` under the write lock, as [`Self::ensure_audio_mode_then`] does, and returns
+    /// the new load's revision. A failed load leaves NDL unloaded and returns the error.
     pub fn reload_same_then(
         &self,
         generation: u64,
         revision: u64,
         on_reloaded: impl FnOnce(),
-    ) -> Result<bool, String> {
+    ) -> Result<Option<u64>, String> {
         let mut state = self.write();
         if !state.loaded
             || generation == 0
             || state.load_gen != generation
             || state.revision != revision
         {
-            return Ok(false);
+            return Ok(None);
         }
         // SAFETY: plain call; NDL tolerates an unload of what it loaded.
         unsafe { (self.api.unload)() };
@@ -523,7 +523,7 @@ impl Ndl {
         self.try_load(&mut state, &mut info)?;
         self.after_load(&mut state);
         on_reloaded();
-        Ok(true)
+        Ok(Some(state.revision))
     }
 
     /// Reloads with another audio channel count when the stream's differs from the load's.

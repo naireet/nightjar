@@ -2,7 +2,7 @@
 //! decoded to PCM and fed to the same NDL load, so both play on one clock.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nightjar_core::control::HdrMetadata;
 use nightjar_core::sdp::{
@@ -100,6 +100,8 @@ pub struct MediaShared {
     render_now: AtomicI32,
     render_max: AtomicI32,
     timing: Mutex<Timing>,
+    /// Ends the running stream with a message (set by `stream.rs`).
+    on_fatal: OnceLock<Box<dyn Fn(String) + Send + Sync>>,
 }
 
 impl MediaShared {
@@ -120,6 +122,7 @@ impl MediaShared {
             render_now: AtomicI32::new(-1),
             render_max: AtomicI32::new(-1),
             timing: Mutex::new(Timing::default()),
+            on_fatal: OnceLock::new(),
         })
     }
 
@@ -128,9 +131,18 @@ impl MediaShared {
         *self.error.lock().unwrap_or_else(|p| p.into_inner()) = message;
     }
 
-    /// Records a decoder failure from outside the decoder (the C1 start check's reload).
+    /// How a decoder failure outside the decoder ends the running stream.
+    pub fn set_on_fatal(&self, end: impl Fn(String) + Send + Sync + 'static) {
+        let _ = self.on_fatal.set(Box::new(end));
+    }
+
+    /// Ends the running stream after a decoder failure outside the decoder (the C1 start check's
+    /// reload left NDL unloaded).
     pub fn fail_stream(&self, message: String) {
-        self.fail(message);
+        self.fail(message.clone());
+        if let Some(end) = self.on_fatal.get() {
+            end(message);
+        }
     }
 
     /// Makes the decoder drop frames until a key frame, which it asks the PC for.
