@@ -1,0 +1,72 @@
+# Fork-only dev build of the LG webOS .ipk (same steps as release.yml's webos job, no signing or
+# promotion). Runs on pushes to non-main branches and on manual dispatch.
+name: webOS dev build
+
+on:
+  push:
+    branches-ignore: [main]
+    paths:
+      - 'protocol/**'
+      - 'scripts/package-webos.py'
+      - 'app/build.gradle'
+      - '.github/workflows/webos-dev.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: webos-dev-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  webos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ZIG_VERSION: '0.15.2'
+      ZIG_SHA256: 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
+      RUSTUP_TOOLCHAIN: '1.98.1-x86_64-unknown-linux-gnu'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install 1.98.1-x86_64-unknown-linux-gnu --profile minimal --no-self-update
+      - name: Rust version
+        id: rustc
+        run: echo "version=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
+      - name: Install armv7 target and Zig
+        run: |
+          rustup target add armv7-unknown-linux-gnueabi
+          zig_archive="zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          curl -sSLf --retry 10 --retry-delay 30 --retry-all-errors \
+            -o "$RUNNER_TEMP/$zig_archive" \
+            "https://ziglang.org/download/$ZIG_VERSION/$zig_archive"
+          echo "$ZIG_SHA256  $RUNNER_TEMP/$zig_archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar -xf "$RUNNER_TEMP/$zig_archive" -C "$RUNNER_TEMP/zig"
+          echo "$RUNNER_TEMP/zig/zig-x86_64-linux-$ZIG_VERSION" >> "$GITHUB_PATH"
+      - name: Cargo registry cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-registry-linux-${{ hashFiles('protocol/Cargo.lock') }}
+          restore-keys: cargo-registry-linux-
+      - name: Cargo target cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: protocol/target/armv7-unknown-linux-gnueabi
+          key: webos-${{ steps.rustc.outputs.version }}-${{ env.ZIG_VERSION }}-${{ hashFiles('protocol/Cargo.lock', 'protocol/Cargo.toml', 'protocol/webos/Cargo.toml') }}
+          restore-keys: webos-${{ steps.rustc.outputs.version }}-${{ env.ZIG_VERSION }}-
+      - name: Build and package the webOS .ipk
+        run: |
+          bash protocol/build-webos.sh
+          ls -lh protocol/target/webos/*.ipk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: webos-dev-ipk
+          path: protocol/target/webos/com.butterpollo.nightjar_*_arm.ipk
+          if-no-files-found: error
