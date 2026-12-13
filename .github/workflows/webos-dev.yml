@@ -71,6 +71,7 @@ jobs:
         run: |
           rustfmt --check --edition 2024 webos/src/start_check.rs
           cargo test -p nightjar-webos --locked
+          cargo test -p nightjar-core --locked --lib rtsp::
       - name: Build and package the webOS .ipk
         run: |
           bash protocol/build-webos.sh

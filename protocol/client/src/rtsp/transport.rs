@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a request keeps retrying a refused or unanswered connection: a host can take over
+/// 10 seconds to set up its display after answering /launch.
+const CONNECT_WINDOW: Duration = Duration::from_secs(25);
 const RECEIVE_TIMEOUT: Duration = Duration::from_secs(15);
 const RETRY_DELAY: Duration = Duration::from_millis(500);
 const INTERRUPT_SLICE: Duration = Duration::from_millis(50);
@@ -228,8 +231,9 @@ fn connect_interruptible(
     Ok(socket.into())
 }
 
-/// One request on its own connection, read until the host closes it. Connection refusals
-/// are retried for 10 seconds: GFE 3.22 answers /launch before it listens for RTSP.
+/// One request on its own connection, read until the host closes it. Refused or unanswered
+/// connections are retried for [`CONNECT_WINDOW`]: GFE 3.22 answers /launch before it listens for
+/// RTSP, and a host that restarts its display may take over 10 seconds to.
 pub fn transact(
     address: SocketAddr,
     request: &[u8],
@@ -244,16 +248,45 @@ pub fn transact(
             Ok(())
         }
     };
-    let mut retries = 0;
+    let started = Instant::now();
+    let window = started + CONNECT_WINDOW;
+    let mut retries = 0u32;
     let mut socket = loop {
         check()?;
-        match connect_interruptible(address, CONNECT_TIMEOUT, interrupted) {
-            Ok(socket) => break socket,
-            Err(RtspError::Io(e)) if e.kind() == ErrorKind::ConnectionRefused && retries < 20 => {
+        let left = window.saturating_duration_since(Instant::now());
+        let timeout = CONNECT_TIMEOUT.min(left.max(RETRY_DELAY));
+        match connect_interruptible(address, timeout, interrupted) {
+            Ok(socket) => {
+                if retries > 0 {
+                    warn(&format!(
+                        "[c1-rtsp] the PC took RTSP after {retries} retries, {} ms",
+                        started.elapsed().as_millis()
+                    ));
+                }
+                break socket;
+            }
+            Err(RtspError::Io(e))
+                if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::TimedOut)
+                    && Instant::now() + RETRY_DELAY < window =>
+            {
+                if retries == 0 {
+                    warn(&format!(
+                        "[c1-rtsp] the PC is not taking RTSP yet ({e}); retrying for up to {} s",
+                        CONNECT_WINDOW.as_secs()
+                    ));
+                }
                 retries += 1;
                 sleep_interruptible(RETRY_DELAY, interrupted)?;
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                if retries > 0 {
+                    warn(&format!(
+                        "[c1-rtsp] gave up on RTSP after {retries} retries, {} ms: {e}",
+                        started.elapsed().as_millis()
+                    ));
+                }
+                return Err(e);
+            }
         }
     };
     socket.set_nodelay(true)?;
