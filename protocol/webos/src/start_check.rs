@@ -98,11 +98,17 @@ pub fn verdict(state: &OutputState) -> Verdict {
     if state.frames_written.unwrap_or(0) == 0 {
         return Verdict::Unknown("the output has written no frame yet".into());
     }
-    if matched > 0 {
-        Verdict::Bad(format!("frames_matched={matched}"))
-    } else {
-        Verdict::Good
+    if matched == 0 {
+        return Verdict::Good;
     }
+    // Validated on the C1 (webOS 6) only, whose output reports its rate and vsync. Other TVs
+    // (the C6H on webOS 26 shows neither) may keep frames_matched at 1 on good starts.
+    if state.rate_res.is_none() || state.vsync_residual.is_none() {
+        return Verdict::Unknown(format!(
+            "frames_matched={matched}, but no C1 rate/vsync output state: logged only"
+        ));
+    }
+    Verdict::Bad(format!("frames_matched={matched}"))
 }
 
 /// `key = value` or `key: value`, as the observer reads these nodes.
@@ -399,6 +405,11 @@ mod tests {
         let two = parse("@@count 2\n");
         assert!(matches!(verdict(&two), Verdict::Unknown(_)));
         assert!(matches!(verdict(&parse("")), Verdict::Unknown(_)));
+        // A TV without the C1's rate and vsync state never reloads on frames_matched alone.
+        let other_tv = parse(
+            "@@count 1\n@@status 00000214_ffffffc0884c2400\nframes_written = 61\nframes_matched = 1\n@@rate\n@@vsync\n",
+        );
+        assert!(matches!(verdict(&other_tv), Verdict::Unknown(_)));
     }
 
     #[test]

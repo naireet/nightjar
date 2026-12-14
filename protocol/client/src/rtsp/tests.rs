@@ -699,3 +699,35 @@ fn transact_aborts_promptly_when_interrupted_during_retry_or_wait() {
     });
     assert!(start.elapsed() < Duration::from_secs(1));
 }
+
+#[test]
+fn transact_retries_a_connection_the_host_closes_without_an_answer() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let host = std::thread::spawn(move || {
+        // Still setting up: takes the request and hangs up.
+        let (mut first, _) = listener.accept().unwrap();
+        let _ = first.read(&mut [0u8; 64]);
+        drop(first);
+        let (mut second, _) = listener.accept().unwrap();
+        let _ = second.read(&mut [0u8; 64]);
+        second.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n").unwrap();
+    });
+    let warnings = std::sync::Mutex::new(Vec::new());
+    let response = super::transport::transact(
+        address,
+        b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n",
+        &AtomicBool::new(false),
+        false,
+        |m| warnings.lock().unwrap().push(m.to_owned()),
+    )
+    .unwrap();
+    host.join().unwrap();
+    assert!(response.starts_with(b"RTSP/1.0 200 OK"));
+    let warnings = warnings.into_inner().unwrap();
+    assert!(warnings.iter().any(|w| w.contains("answered RTSP after 1 retries")), "{warnings:?}");
+}

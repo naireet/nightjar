@@ -232,14 +232,74 @@ fn connect_interruptible(
 }
 
 /// One request on its own connection, read until the host closes it. Refused or unanswered
-/// connections are retried for [`CONNECT_WINDOW`]: GFE 3.22 answers /launch before it listens for
-/// RTSP, and a host that restarts its display may take over 10 seconds to.
+/// connections, and connections the host closes without an answer, are retried for
+/// [`CONNECT_WINDOW`]: GFE 3.22 answers /launch before it listens for RTSP, and a host that
+/// restarts its display may take over 10 seconds to answer.
 pub fn transact(
     address: SocketAddr,
     request: &[u8],
     interrupted: &AtomicBool,
     network_priority: bool,
     warn: impl Fn(&str),
+) -> Result<Vec<u8>, RtspError> {
+    let started = Instant::now();
+    let window = started + CONNECT_WINDOW;
+    let mut retries = 0u32;
+    let ms = || started.elapsed().as_millis();
+    loop {
+        let result = attempt(address, request, interrupted, network_priority, window, &warn);
+        let retry = match &result {
+            Ok(response) if response.is_empty() => Some("the PC closed RTSP without an answer".to_owned()),
+            Ok(_) => None,
+            Err(RtspError::Io(e))
+                if matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionRefused
+                        | ErrorKind::TimedOut
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                ) =>
+            {
+                Some(format!("the PC is not taking RTSP yet ({e})"))
+            }
+            Err(_) => None,
+        };
+        match retry {
+            Some(why) if Instant::now() + RETRY_DELAY < window => {
+                if retries == 0 {
+                    warn(&format!(
+                        "[c1-rtsp] {why}; retrying for up to {} s",
+                        CONNECT_WINDOW.as_secs()
+                    ));
+                }
+                retries += 1;
+                sleep_interruptible(RETRY_DELAY, interrupted)?;
+            }
+            _ => {
+                match &result {
+                    Ok(response) if !response.is_empty() => {
+                        if retries > 0 {
+                            warn(&format!("[c1-rtsp] the PC answered RTSP after {retries} retries, {} ms", ms()));
+                        }
+                    }
+                    Ok(_) => warn(&format!("[c1-rtsp] RTSP got no answer after {retries} retries, {} ms", ms())),
+                    Err(RtspError::Interrupted) => {}
+                    Err(e) => warn(&format!("[c1-rtsp] RTSP failed after {retries} retries, {} ms: {e}", ms())),
+                }
+                return result;
+            }
+        }
+    }
+}
+
+/// One connection: connect, send `request` and read until the host closes it.
+fn attempt(
+    address: SocketAddr,
+    request: &[u8],
+    interrupted: &AtomicBool,
+    network_priority: bool,
+    window: Instant,
+    warn: &impl Fn(&str),
 ) -> Result<Vec<u8>, RtspError> {
     let check = || {
         if interrupted.load(Ordering::SeqCst) {
@@ -248,47 +308,9 @@ pub fn transact(
             Ok(())
         }
     };
-    let started = Instant::now();
-    let window = started + CONNECT_WINDOW;
-    let mut retries = 0u32;
-    let mut socket = loop {
-        check()?;
-        let left = window.saturating_duration_since(Instant::now());
-        let timeout = CONNECT_TIMEOUT.min(left.max(RETRY_DELAY));
-        match connect_interruptible(address, timeout, interrupted) {
-            Ok(socket) => {
-                if retries > 0 {
-                    warn(&format!(
-                        "[c1-rtsp] the PC took RTSP after {retries} retries, {} ms",
-                        started.elapsed().as_millis()
-                    ));
-                }
-                break socket;
-            }
-            Err(RtspError::Io(e))
-                if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::TimedOut)
-                    && Instant::now() + RETRY_DELAY < window =>
-            {
-                if retries == 0 {
-                    warn(&format!(
-                        "[c1-rtsp] the PC is not taking RTSP yet ({e}); retrying for up to {} s",
-                        CONNECT_WINDOW.as_secs()
-                    ));
-                }
-                retries += 1;
-                sleep_interruptible(RETRY_DELAY, interrupted)?;
-            }
-            Err(e) => {
-                if retries > 0 {
-                    warn(&format!(
-                        "[c1-rtsp] gave up on RTSP after {retries} retries, {} ms: {e}",
-                        started.elapsed().as_millis()
-                    ));
-                }
-                return Err(e);
-            }
-        }
-    };
+    check()?;
+    let left = window.saturating_duration_since(Instant::now());
+    let mut socket = connect_interruptible(address, CONNECT_TIMEOUT.min(left.max(RETRY_DELAY)), interrupted)?;
     socket.set_nodelay(true)?;
     // "Prioritize stream traffic" raises this connection like the rest, as the former C engine did.
     if let Err(e) = priority::prioritize_socket(&socket, Qos::BestEffort, network_priority) {
