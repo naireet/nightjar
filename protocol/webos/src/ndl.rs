@@ -161,6 +161,82 @@ struct State {
 pub struct Ndl {
     api: Api,
     state: RwLock<State>,
+    /// When each recent picture went to the decoder, for the TV decode estimate.
+    submits: SubmitLog,
+}
+
+const SUBMIT_LOG_LEN: u64 = 256;
+
+/// The decoder's recent submissions: slot `n % 256` holds the CLOCK_MONOTONIC time the `n`th
+/// picture of a load returned from `NDL_DirectVideoPlay`, tagged with the load's revision.
+/// Written only by the decode thread (under the read lock), read lock-free by the estimate.
+struct SubmitLog {
+    count: std::sync::atomic::AtomicU64,
+    at_ns: [std::sync::atomic::AtomicU64; SUBMIT_LOG_LEN as usize],
+    tag: [std::sync::atomic::AtomicU64; SUBMIT_LOG_LEN as usize],
+}
+
+impl SubmitLog {
+    fn new() -> Self {
+        Self {
+            count: Default::default(),
+            at_ns: std::array::from_fn(|_| Default::default()),
+            tag: std::array::from_fn(|_| Default::default()),
+        }
+    }
+
+    fn tag(revision: u64, n: u64) -> u64 {
+        (revision << 32) | (n & 0xFFFF_FFFF)
+    }
+
+    fn record(&self, revision: u64) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let n = self.count.fetch_add(1, Relaxed) + 1;
+        let slot = (n % SUBMIT_LOG_LEN) as usize;
+        self.tag[slot].store(0, Release);
+        self.at_ns[slot].store(mono_ns(), Release);
+        self.tag[slot].store(Self::tag(revision, n), Release);
+    }
+
+    /// Pictures of load `revision` submitted by `at_ns`, if the log still covers that time.
+    fn submitted_at(&self, revision: u64, at_ns: u64) -> Option<u64> {
+        use std::sync::atomic::Ordering::Acquire;
+        let (mut by, mut oldest) = (None::<u64>, u64::MAX);
+        for slot in 0..SUBMIT_LOG_LEN as usize {
+            let tag = self.tag[slot].load(Acquire);
+            let at = self.at_ns[slot].load(Acquire);
+            if tag == 0
+                || tag != self.tag[slot].load(Acquire)
+                || (tag >> 32) != (revision & 0xFFFF_FFFF)
+            {
+                continue;
+            }
+            let n = tag & 0xFFFF_FFFF;
+            oldest = oldest.min(n);
+            if at <= at_ns {
+                by = Some(by.map_or(n, |b| b.max(n)));
+            }
+        }
+        // Before the oldest logged picture is unknown unless that was the load's first.
+        by.or((oldest == 1).then_some(0))
+    }
+}
+
+/// CLOCK_MONOTONIC in nanoseconds (what `/proc/timer_list` reports as "now").
+pub fn mono_ns() -> u64 {
+    clock_ns(libc::CLOCK_MONOTONIC)
+}
+
+/// CLOCK_BOOTTIME in nanoseconds (what `/proc/uptime` reports).
+pub fn boot_ns() -> u64 {
+    clock_ns(libc::CLOCK_BOOTTIME)
+}
+
+fn clock_ns(clock: libc::clockid_t) -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a valid timespec to write.
+    unsafe { libc::clock_gettime(clock, &mut ts) };
+    (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
 }
 
 static FORMAT_S16LE: &CStr = c"S16LE";
@@ -249,6 +325,7 @@ impl Ndl {
                 audio_mode: AudioMode::Pcm { channels: 2 },
                 hdr: Mutex::new(None),
             }),
+            submits: SubmitLog::new(),
         }
     }
 
@@ -468,6 +545,8 @@ impl Ndl {
     fn after_load(&self, state: &mut State) {
         state.loaded = true;
         state.revision = state.revision.wrapping_add(1);
+        // No picture plays during a load (write lock): the new load counts from zero.
+        self.submits.count.store(0, std::sync::atomic::Ordering::Relaxed);
         // Prime the audio pipeline with one silent frame, as ss4s does.
         match state.audio_mode {
             AudioMode::Pcm { channels } => {
@@ -605,7 +684,14 @@ impl Ndl {
         if rc != 0 {
             return Err(self.error());
         }
+        self.submits.record(state.revision);
         Ok(true)
+    }
+
+    /// Pictures the current load of `revision` had handed to the decoder by `at_ns`
+    /// (CLOCK_MONOTONIC), while the log still reaches back that far.
+    pub fn submitted_at(&self, revision: u64, at_ns: u64) -> Option<u64> {
+        self.submits.submitted_at(revision, at_ns)
     }
 
     /// The pictures waiting in NDL's render buffer, where this NDL tells.

@@ -102,6 +102,7 @@ pub struct MediaShared {
     timing: Mutex<Timing>,
     /// Ends the running stream with a message (set by `stream.rs`).
     on_fatal: OnceLock<Box<dyn Fn(String) + Send + Sync>>,
+    decode_estimate: Mutex<Option<(u32, std::time::Instant)>>,
 }
 
 impl MediaShared {
@@ -123,6 +124,7 @@ impl MediaShared {
             render_max: AtomicI32::new(-1),
             timing: Mutex::new(Timing::default()),
             on_fatal: OnceLock::new(),
+            decode_estimate: Mutex::new(None),
         })
     }
 
@@ -143,6 +145,20 @@ impl MediaShared {
         if let Some(end) = self.on_fatal.get() {
             end(message);
         }
+    }
+
+    /// The latest TV decode estimate: pictures inside the TV's decoder, from the root reads.
+    pub fn set_decode_estimate(&self, in_decoder: u32) {
+        *self.decode_estimate.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((in_decoder, std::time::Instant::now()));
+    }
+
+    /// The TV decode estimate if one was read in the last three seconds.
+    pub fn decode_estimate(&self) -> Option<u32> {
+        let estimate = *self.decode_estimate.lock().unwrap_or_else(|p| p.into_inner());
+        estimate
+            .filter(|(_, at)| at.elapsed() < std::time::Duration::from_secs(3))
+            .map(|(n, _)| n)
     }
 
     /// Makes the decoder drop frames until a key frame, which it asks the PC for.

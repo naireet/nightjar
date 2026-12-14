@@ -17,6 +17,8 @@ use crate::logf;
 use crate::media::MediaShared;
 use crate::ndl;
 
+mod decode;
+
 /// Log prefix for everything about this check.
 pub const TAG: &str = "[c1-ndl]";
 /// The fork build's tag (`c1fix.N`), set by its CI workflow.
@@ -223,16 +225,19 @@ pub fn prewarm() {
     }
 }
 
-/// Checks the stream that `generation` loaded, on its own thread. Only streams above 60 fps can
-/// start bad this way.
+/// Checks the stream that `generation` loaded, then estimates its TV decode time, on its own
+/// thread. Only streams above 60 fps can start bad this way.
 pub fn spawn(shared: Arc<MediaShared>, generation: u64, fps: i32) {
-    if fps <= 60 {
-        logf!("{TAG} check skipped: a {fps} fps stream");
-        return;
-    }
     let spawned = std::thread::Builder::new()
         .name("c1-ndl".into())
-        .spawn(move || run(&shared, generation));
+        .spawn(move || {
+            if fps > 60 {
+                run(&shared, generation);
+            } else {
+                logf!("{TAG} check skipped: a {fps} fps stream");
+            }
+            decode::run(&shared, generation, fps);
+        });
     if let Err(e) = spawned {
         logf!("{TAG} check skipped: no thread: {e}");
     }

@@ -2716,9 +2716,22 @@ impl<'a> App<'a> {
             self.overlay.stats.push(("Frame transfer".into(), format!("{:.1} ms (most {:.1})", t.arrive.0, t.arrive.1)));
             self.overlay.stats.push(("Nightjar".into(), format!("{:.2} ms (most {:.1})", t.handoff.0, t.handoff.1)));
             self.overlay.stats.push(("Frame size".into(), format!("{:.0} KB (most {:.0})", t.kb.0, t.kb.1)));
+            // Estimated from the decoder's root-only counters where Homebrew Channel can read them.
+            let decode_ms = running.media.decode_estimate().map(|n| {
+                let ms = n as f32 * frame_ms;
+                let frames = if n == 1 { "frame" } else { "frames" };
+                self.overlay.stats.push(("TV decode".into(), format!("≈ {ms:.0} ms ({n} {frames})")));
+                ms
+            });
             let tv_ms = tv_buffer.map_or(0.0, |(now, _)| now as f32 * frame_ms);
-            let sum = rtt_ms.unwrap_or(0.0) / 2.0 + t.host.map_or(0.0, |(avg, _)| avg) + t.arrive.0 + t.handoff.0 + tv_ms;
-            self.overlay.stats.push(("Measured delay".into(), format!("≈ {sum:.0} ms + TV decoding and picture")));
+            let sum = rtt_ms.unwrap_or(0.0) / 2.0
+                + t.host.map_or(0.0, |(avg, _)| avg)
+                + t.arrive.0
+                + t.handoff.0
+                + tv_ms
+                + decode_ms.unwrap_or(0.0);
+            let rest = if decode_ms.is_some() { "TV picture" } else { "TV decoding and picture" };
+            self.overlay.stats.push(("Measured delay".into(), format!("≈ {sum:.0} ms + {rest}")));
         }
         self.overlay.stats.extend([
             (
