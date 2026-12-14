@@ -103,7 +103,11 @@ fn placed(clocks: &[Clock]) -> Option<(u64, u64)> {
         }
     };
     let (a, b) = (mono(first)?, mono(second)?);
-    let step = if matches!(first, Clock::Boot(_)) { 10_000_000 } else { 0 };
+    let step = if matches!(first, Clock::Boot(_)) {
+        10_000_000
+    } else {
+        0
+    };
     let width = b.checked_sub(a)? + step;
     Some((a + (b - a) / 2, width))
 }
